@@ -1,10 +1,21 @@
 # derpmap-to-lsrules.jq
 #
 # Converts the Tailscale DERP map into a Little Snitch .lsrules rule group,
-# emitting one rule per (protocol, port) per region, addressed by IP literal.
+# emitting one outgoing rule per (protocol, port) per region and one incoming
+# rule per protocol per region, addressed by IP literal.
 #
-# STUN rules are constrained to the Tailscale code IDs; port 80 and port 443
-# rules use the general --arg process value (default "any").
+# Incoming rules use `"ports": "any"`: for an incoming connection Little Snitch
+# matches `ports` against the *local* port, which for Tailscale is not a fixed
+# number, so the DERP/STUN port numbers cannot be used there. They are still
+# restricted to the protocol, the region's addresses and the Tailscale code IDs
+# (never --arg process, which would open every listening service to those
+# addresses). See https://help.obdev.at/littlesnitch6/concepts-rules
+# --arg directions
+# selects which directions are generated, as a comma-separated list of
+# "outgoing" and "incoming" (default: both).
+#
+# STUN and incoming rules are constrained to the Tailscale code IDs; outgoing
+# port 80 and port 443 rules use the general --arg process value (default "any").
 #
 # Usage:
 #   curl -fsSL https://controlplane.tailscale.com/derpmap/default \
@@ -13,7 +24,7 @@
 #          --arg process any \
 #     > tailscale-derp.lsrules
 #
-# --arg stun_processes overrides the STUN identities; it takes a
+# --arg stun_processes overrides the STUN and incoming identities; it takes a
 # comma-separated list and generates one rule per identity.
 #
 # A parallel set of `"process": "any"` + `"via": <code ID>` rules is also
@@ -101,11 +112,20 @@ def via_wanted($scope):
    end) as $via_processes
 | ((($ARGS.named.via_scope // "all") | split_arg)
    | if length == 0 then ["all"] else . end) as $via_scope
+| ((($ARGS.named.directions // "") | split_arg)
+   | if length == 0 then ["outgoing", "incoming"] else . end) as $directions
 | ($ARGS.named.name // "Tailscale DERP servers") as $groupname
 | {
     name: $groupname,
     description:
-      "Allows outgoing traffic to port 443 and STUN to every node in the Tailscale DERP map, plus port 80 for nodes advertising CanPort80. One rule per port per region, addressed by IP literal. STUN is constrained to the Tailscale code IDs. Generated from https://controlplane.tailscale.com/derpmap/default",
+      ([ (if ($directions | index("outgoing"))
+          then "Allows outgoing traffic to port 443 and STUN to every node in the Tailscale DERP map, plus port 80 for nodes advertising CanPort80. One rule per port per region, addressed by IP literal."
+          else empty end),
+         (if ($directions | index("incoming"))
+          then "Allows incoming TCP and UDP traffic from every node in the Tailscale DERP map, on any local port. One rule per protocol per region, addressed by IP literal."
+          else empty end),
+         "STUN and incoming rules are constrained to the Tailscale code IDs. Generated from https://controlplane.tailscale.com/derpmap/default" ]
+       | join(" ")),
     rules:
       [ (.Regions // {})
         | to_entries
@@ -116,34 +136,42 @@ def via_wanted($scope):
             | (node_addresses) as $addrs
             | select(($addrs | length) > 0)
             | services[]
-            | { svc, label, protocol, port, addrs: $addrs } ]
-        | group_by([.protocol, .port])
+            | { svc, label, protocol, port, addrs: $addrs } ] as $entries
+        | ("outgoing", "incoming") as $dir
+        | select($directions | index($dir))
+        | $entries
+        # Incoming rules cannot match on the remote port, so they are grouped
+        # by protocol only and cover every local port.
+        | (if $dir == "incoming" then group_by([.protocol])
+           else group_by([.protocol, .port]) end)
         | sort_by([.[0].protocol, .[0].port])
         | .[]
         | (map(.addrs) | add | unique) as $remotes
         | (map(.label) | unique | join(" / ")) as $labels
-        | (if (map(.svc) | index("stun")) then $stun_processes else [$process] end) as $procs
+        | (if $dir == "incoming" or (map(.svc) | index("stun")) then $stun_processes else [$process] end) as $procs
         | .[0] as $first
+        | (if $dir == "incoming" then "any" else ($first.port | tostring) end) as $ports
+        | (if $dir == "incoming" then "Incoming from " else "" end) as $prefix
         | ($remotes | join(",")) as $remote_str
         | "region \($rid) \($region.value.RegionCode // "?") / \($region.value.RegionName // "?"), \($remotes | length) address(es)" as $where
         | ( ( $procs[]
               | { action: "allow",
                   process: .,
-                  direction: "outgoing",
+                  direction: $dir,
                   protocol: $first.protocol,
-                  ports: ($first.port | tostring),
+                  ports: $ports,
                   "remote-addresses": $remote_str,
-                  notes: "\($labels): \($where)" } ),
+                  notes: "\($prefix)\($labels): \($where)" } ),
             ( if via_wanted($via_scope)
               then ( $via_processes[]
                      | { action: "allow",
                          process: "any",
                          via: .,
-                         direction: "outgoing",
+                         direction: $dir,
                          protocol: $first.protocol,
-                         ports: ($first.port | tostring),
+                         ports: $ports,
                          "remote-addresses": $remote_str,
-                         notes: "\($labels): \($where)" } )
+                         notes: "\($prefix)\($labels): \($where)" } )
               else empty
               end ) )
       ]
