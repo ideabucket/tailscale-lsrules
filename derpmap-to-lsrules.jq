@@ -1,18 +1,22 @@
 # derpmap-to-lsrules.jq
 #
 # Converts the Tailscale DERP map into a Little Snitch .lsrules rule group,
-# emitting one outgoing rule per (protocol, port) per region and one incoming
-# rule per protocol per region, addressed by IP literal.
+# emitting one outgoing rule per (protocol, port) and one incoming rule per
+# protocol, addressed by IP literal, for each process identity.
+#
+# Each rule covers every region, which keeps the file small. --arg per_region
+# true emits a separate set of rules for each region instead: they allow the
+# same traffic, but name the region in the notes and can be toggled per region.
 #
 # Incoming rules use `"ports": "any"`: for an incoming connection Little Snitch
 # matches `ports` against the *local* port, which for Tailscale is not a fixed
 # number, so the DERP/STUN port numbers cannot be used there. They are still
-# restricted to the protocol, the region's addresses and the Tailscale code IDs
+# restricted to the protocol, the DERP addresses and the Tailscale code IDs
 # (never --arg process, which would open every listening service to those
 # addresses). See https://help.obdev.at/littlesnitch6/concepts-rules
-# --arg directions
-# selects which directions are generated, as a comma-separated list of
-# "outgoing" and "incoming" (default: both).
+#
+# --arg directions selects which directions are generated, as a comma-separated
+# list of "outgoing" and "incoming" (default: both).
 #
 # STUN and incoming rules are constrained to the Tailscale code IDs; outgoing
 # port 80 and port 443 rules use the general --arg process value (default "any").
@@ -114,15 +118,17 @@ def via_wanted($scope):
    | if length == 0 then ["all"] else . end) as $via_scope
 | ((($ARGS.named.directions // "") | split_arg)
    | if length == 0 then ["outgoing", "incoming"] else . end) as $directions
+| (($ARGS.named.per_region // "false") == "true") as $per_region
+| (if $per_region then " per region" else "" end) as $per
 | ($ARGS.named.name // "Tailscale DERP servers") as $groupname
 | {
     name: $groupname,
     description:
       ([ (if ($directions | index("outgoing"))
-          then "Allows outgoing traffic to port 443 and STUN to every node in the Tailscale DERP map, plus port 80 for nodes advertising CanPort80. One rule per port per region, addressed by IP literal."
+          then "Allows outgoing traffic to port 443 and STUN to every node in the Tailscale DERP map, plus port 80 for nodes advertising CanPort80. One rule per port\($per), addressed by IP literal."
           else empty end),
          (if ($directions | index("incoming"))
-          then "Allows incoming TCP and UDP traffic from every node in the Tailscale DERP map, on any local port. One rule per protocol per region, addressed by IP literal."
+          then "Allows incoming TCP and UDP traffic from every node in the Tailscale DERP map, on any local port. One rule per protocol\($per), addressed by IP literal."
           else empty end),
          "STUN and incoming rules are constrained to the Tailscale code IDs. Generated from https://controlplane.tailscale.com/derpmap/default" ]
        | join(" ")),
@@ -130,13 +136,16 @@ def via_wanted($scope):
       [ (.Regions // {})
         | to_entries
         | sort_by(.value.RegionID // 0)
-        | .[] as $region
-        | ($region.value.RegionID // $region.key) as $rid
-        | [ ($region.value.Nodes // [])[]
-            | (node_addresses) as $addrs
-            | select(($addrs | length) > 0)
-            | services[]
-            | { svc, label, protocol, port, addrs: $addrs } ] as $entries
+        | map(. as $region
+              | ($region.value.RegionID // $region.key) as $rid
+              | [ ($region.value.Nodes // [])[]
+                  | (node_addresses) as $addrs
+                  | select(($addrs | length) > 0)
+                  | services[]
+                  | { svc, label, protocol, port, addrs: $addrs,
+                      region: "region \($rid) \($region.value.RegionCode // "?") / \($region.value.RegionName // "?")" } ])
+        # One list of service entries per region, or a single combined list.
+        | (if $per_region then .[] else (add // []) end) as $entries
         | ("outgoing", "incoming") as $dir
         | select($directions | index($dir))
         | $entries
@@ -153,7 +162,9 @@ def via_wanted($scope):
         | (if $dir == "incoming" then "any" else ($first.port | tostring) end) as $ports
         | (if $dir == "incoming" then "Incoming from " else "" end) as $prefix
         | ($remotes | join(",")) as $remote_str
-        | "region \($rid) \($region.value.RegionCode // "?") / \($region.value.RegionName // "?"), \($remotes | length) address(es)" as $where
+        | (map(.region) | unique) as $regions
+        | (if $per_region then $regions[0] else "\($regions | length) region(s)" end) as $scope
+        | "\($scope), \($remotes | length) address(es)" as $where
         | ( ( $procs[]
               | { action: "allow",
                   process: .,
